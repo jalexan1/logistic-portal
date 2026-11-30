@@ -8,6 +8,8 @@
 //                     que se deben corregir. Quien radique con ese NIT ve la nota y
 //                     corrige; el cliente vuelve aquí como pendiente (SQL 034).
 //       · Inactivar → 06-nov: botón aparte; el cliente queda inactivo.
+//     27-nov: casillas (una a una o todas) + «Descargar Excel» → CLT.xlsx
+//     con nit, nombrecliente, direccion, ciudad, departamento y telefono.
 //  2. «Clientes»: todo el maestro con filtros por columna, paginación y CRUD:
 //     crear, editar, inactivar / reactivar y eliminar. Al eliminar se pregunta:
 //       · Inactivar  (se puede recuperar), o
@@ -26,6 +28,8 @@ import { descargarPlantillaClientes } from "../services/plantillaClientesExcel";
 import { fechaHoraBogota } from "../utils/fechas";
 import Paginador from "./Paginador";
 import { coincide, nombreCampos } from "../utils/tablaLineas";
+import Casilla from "./Casilla";
+import { descargarClt, NOMBRE_ARCHIVO_CLT } from "../services/cltExcelService";
 
 // Campos que el supervisor puede marcar al rechazar (códigos de core.destinatarios.campos_corregir)
 const CAMPOS_RECHAZO = [
@@ -135,6 +139,7 @@ export default function Clientes() {
   const [edicion, setEdicion] = useState(null);     // { original|null, d, faltan, error, guardando }
   const [eliminar, setEliminar] = useState(null);   // { c, opcion, error, trabajando }
   const [cargaMasiva, setCargaMasiva] = useState(false);
+  const [selClt, setSelClt] = useState(() => new Set());   // 27-nov: ids marcados para CLT.xlsx
 
   const aviso = (m) => { setToast(m); setTimeout(() => setToast(""), 4000); };
 
@@ -152,6 +157,18 @@ export default function Clientes() {
   const pendientes = useMemo(() => datos.filter(c => c.estado_revision === "PENDIENTE")
     .sort((a, b) => String(b.created_at).localeCompare(String(a.created_at))), [datos]);
   const maestro = useMemo(() => datos.filter(c => c.estado_revision !== "PENDIENTE"), [datos]);
+  // 27-nov: selección para CLT.xlsx (solo cuenta lo que sigue en la tabla de pendientes)
+  const marcadosClt = useMemo(() => pendientes.filter(c => selClt.has(c.id)), [pendientes, selClt]);
+  const todosClt = pendientes.length > 0 && marcadosClt.length === pendientes.length;
+  const marcarClt = (id, on) => setSelClt(prev => { const n = new Set(prev); if (on) n.add(id); else n.delete(id); return n; });
+  const marcarTodosClt = (on) => setSelClt(on ? new Set(pendientes.map(c => c.id)) : new Set());
+  const descargarCltSeleccion = () => {
+    if (!marcadosClt.length) { aviso("⚠ Marque al menos un cliente para descargar el Excel."); return; }
+    try {
+      descargarClt(marcadosClt);
+      aviso(`✓ ${NOMBRE_ARCHIVO_CLT} descargado con ${marcadosClt.length} cliente${marcadosClt.length !== 1 ? "s" : ""}`);
+    } catch (e) { aviso("⚠ No se pudo generar el Excel: " + e.message); }
+  };
   const filtrados = useMemo(() => maestro.filter(c => COLUMNAS.every(col => coincide(valor(c, col.key), filtros[col.key]))), [maestro, filtros]);
   const hayFiltros = Object.values(filtros).some(v => String(v || "").trim());
   const paginaActual = Math.min(pagina, Math.max(1, Math.ceil(filtrados.length / porPagina)));
@@ -244,6 +261,17 @@ export default function Clientes() {
             <div style={{ fontSize: 14, fontWeight: 700, color: "#1a2e27" }}>Clientes por revisar (creados en Despachos)</div>
             <div style={{ fontSize: 11, color: "#6B8F80" }}>Revise los datos, deje una nota y apruebe: el cliente pasa a la tabla de clientes. Si le faltan datos, recházelo marcando qué debe corregirse; si está duplicado o no debe usarse, inactívelo.</div>
           </div>
+          {pendientes.length > 0 && (
+            <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 10, flexShrink: 0 }}>
+              <span style={{ fontSize: 12, color: "#6B8F80", whiteSpace: "nowrap" }}>{marcadosClt.length} de {pendientes.length} marcado{pendientes.length !== 1 ? "s" : ""}</span>
+              <button onClick={descargarCltSeleccion} disabled={!marcadosClt.length}
+                title={marcadosClt.length ? `Descargar ${NOMBRE_ARCHIVO_CLT} con los clientes marcados` : "Marque uno o varios clientes (o todos con la casilla del encabezado)"}
+                style={{ ...btnPri, display: "flex", alignItems: "center", gap: 7, opacity: marcadosClt.length ? 1 : 0.45, cursor: marcadosClt.length ? "pointer" : "not-allowed" }}>
+                <svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M7 1v8M4 6l3 3 3-3M2 11v.5A1.5 1.5 0 003.5 13h7A1.5 1.5 0 0012 11.5V11" stroke="white" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/></svg>
+                Descargar Excel
+              </button>
+            </div>
+          )}
         </div>
         {cargando && <div style={{ padding: 16, fontSize: 13, color: "#6B8F80" }}>Cargando…</div>}
         {!cargando && pendientes.length === 0 && <div style={{ padding: 18, fontSize: 13, color: "#9CB8AE", textAlign: "center" }}>No hay clientes pendientes de revisión.</div>}
@@ -251,17 +279,25 @@ export default function Clientes() {
           <div style={{ overflow: "auto", maxHeight: 320 }}>
             <table style={{ borderCollapse: "separate", borderSpacing: 0, width: "100%", minWidth: 1100 }}>
               <thead style={{ position: "sticky", top: 0, zIndex: 1 }}><tr>
-                {["NIT", "Nombre", "Dirección", "Ciudad", "Departamento", "Creado por", "Creado el", ""].map((h, i) => <th key={i} style={th}>{h}</th>)}
+                <th style={{ ...th, width: 44, padding: "4px 6px" }}>
+                  <Casilla marcada={todosClt} parcial={marcadosClt.length > 0} onChange={marcarTodosClt}
+                    titulo={todosClt ? "Desmarcar todos" : "Marcar todos para descargar CLT.xlsx"} />
+                </th>
+                {["NIT", "Nombre", "Dirección", "Ciudad", "Departamento", "Teléfono", "Creado por", "Creado el", ""].map((h, i) => <th key={i} style={th}>{h}</th>)}
               </tr></thead>
               <tbody>{pendientes.map(c => (
-                <tr key={c.id}>
+                <tr key={c.id} style={{ background: selClt.has(c.id) ? "#F2FAF6" : undefined }}>
+                  <td style={{ ...td, padding: "2px 6px", width: 44 }}>
+                    <Casilla marcada={selClt.has(c.id)} onChange={on => marcarClt(c.id, on)} titulo={`Marcar ${c.nombre} para CLT.xlsx`} />
+                  </td>
                   <td style={td}>{c.nit}</td>
-                  <td style={{ ...td, fontWeight: 700, color: "#0F6E56", maxWidth: 260 }} title={c.nombre}>{c.nombre}
+                  <td style={{ ...td, fontWeight: 700, color: "#0F6E56", maxWidth: 230 }} title={c.nombre}>{c.nombre}
                     {c.corregido_at && <span title={`Rechazado antes: «${c.nota_revision || ""}». Corregido por ${c.corregido_por_nombre || "—"} el ${fechaHoraBogota(c.corregido_at)}`} style={{ marginLeft: 6, fontSize: 10, fontWeight: 600, color: "#1D4ED8", background: "#EFF6FF", border: "1px solid #BFDBFE", borderRadius: 20, padding: "1px 7px" }}>Corregido</span>}
                   </td>
-                  <td style={{ ...td, maxWidth: 220 }} title={c.direccion || ""}>{c.direccion || "—"}</td>
+                  <td style={{ ...td, maxWidth: 170 }} title={c.direccion || ""}>{c.direccion || "—"}</td>
                   <td style={td}>{c.ciudad || "—"}</td>
                   <td style={td}>{c.departamento || "—"}</td>
+                  <td style={td}>{c.telefono || "—"}</td>
                   <td style={td}>{c.creado_por_nombre || "—"}</td>
                   <td style={td}>{fechaHoraBogota(c.created_at)}</td>
                   <td style={{ ...td, textAlign: "right" }}><button onClick={() => abrirRevision(c)} style={btnPri}>Revisar</button></td>

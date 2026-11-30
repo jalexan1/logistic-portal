@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect } from "react";
-import { BD_CLIENTES, buscarPorNombre, buscarNombreExacto, esRechazado, cargarDestinatarios } from "../services/clientesService";
+import { BD_CLIENTES, buscarPorNombre, buscarNombreExacto, esRechazado, cargarDestinatarios, clienteDeMotivo } from "../services/clientesService";
 import { radicarSolicitud, nuevaLlave, obtenerLineas } from "../services/solicitudesService";
 import { cargarItemsEan, eanDeSku, cargarCiudades, departamentoDeCiudad } from "../services/maestrosService";
 import { normalizarLinea, descargarExcelPlantilla } from "../services/excelDespachoService";
@@ -28,9 +28,21 @@ const up = v => typeof v === "string" ? v.toUpperCase() : v;
 // ── Listas del encabezado (fase 6) ──
 // valor = lo que se guarda en la base · etiqueta = lo que ve el usuario
 // (AREAS, MOTIVOS y MOTIVOS_SIN_CLIENTE están en utils/tablaLineas.js)
-// Campos del cliente que se llenan con la palabra del motivo (LUEGO PAGO / FARMATODO)
+// Campos del cliente de los motivos LUEGO PAGO / FARMATODO.
+// 27-nov: ya no se llenan con la palabra del motivo: se traen del MAESTRO DE CLIENTES
+// (NIT, nombre, dirección, ciudad, departamento y teléfono principal) y quedan
+// bloqueados en la línea; solo se modifican desde Maestros › Clientes.
 const CAMPOS_CLIENTE = ["destinatario", "nombre", "direccion", "telefono", "lugar", "departamento"];
-const llenarSinCliente = (r, motivo) => ({ ...r, ...Object.fromEntries(CAMPOS_CLIENTE.map(k => [k, motivo])) });
+const CLIENTE_VACIO = Object.fromEntries(CAMPOS_CLIENTE.map(k => [k, ""]));
+const datosClienteFijo = (motivo) => {
+  const c = clienteDeMotivo(motivo);
+  if (!c) return null;
+  const [nit, m] = c;
+  return { destinatario: nit, nombre: m.nombre || "", direccion: m.direccion || "", lugar: m.ciudad || "",
+    departamento: m.departamento || departamentoDeCiudad(m.ciudad) || "", telefono: m.telefono || "" };
+};
+// Sin cliente en el maestro → campos vacíos (en amarillo): no se puede radicar
+const llenarSinCliente = (r, fijos) => ({ ...r, ...(fijos || CLIENTE_VACIO) });
 const sinTildes = v => String(v || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toUpperCase().trim();
 const areaDeLista = v => AREAS.find(a => a.valor === sinTildes(v))?.valor || "";
 const FLECHA_SELECT = "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M1 1l4 4 4-4' stroke='%230F6E56' stroke-width='1.6' fill='none'/%3E%3C/svg%3E\") no-repeat right 10px center";
@@ -112,23 +124,32 @@ function CargaPedido({ modo = "CARGA", meta, showToast, onRadicada, onNuevo }) {
   const [cargandoExcel, setCargandoExcel] = useState(false);
   const [dragExcel, setDragExcel] = useState(false);
   const excelInputRef = useRef(null);
-  // ── Motivo sin cliente (LUEGO PAGO / FARMATODO) ──
-  // Al elegirlo, NIT, nombre, dirección, teléfono, ciudad y departamento se
-  // llenan con la palabra del motivo y no se pide buscar ni crear el cliente.
-  // Si se cambia a otro motivo, se recuperan los datos que traía el archivo.
+  // ── Motivo con cliente fijo (LUEGO PAGO / FARMATODO) ──
+  // 27-nov: al elegirlo, NIT, nombre, dirección, ciudad, departamento y teléfono
+  // se traen del maestro de clientes (manual, Excel y PDF; también en cada línea
+  // nueva) y quedan bloqueados. Si se cambia a otro motivo, se recuperan los datos
+  // que traía el archivo o se habían digitado.
   const sinCliente = MOTIVOS_SIN_CLIENTE.includes(meta.proceso);
+  const [maestroVersion, setMaestroVersion] = useState(0);   // se sube al recargar el maestro
+  const clienteFijo = sinCliente ? datosClienteFijo(meta.proceso) : null;
+  // Si el cliente no está en el maestro en memoria, se recarga una vez (pudo crearse hace poco)
+  useEffect(() => {
+    if (!sinCliente || datosClienteFijo(meta.proceso)) return;
+    cargarDestinatarios({ forzar: true }).then(() => setMaestroVersion(v => v + 1)).catch(() => {});
+  }, [sinCliente, meta.proceso]);
   useEffect(() => {
     if (!pdfRows.length) return;
     if (sinCliente) {
-      if (pdfRows.every(r => CAMPOS_CLIENTE.every(k => r[k] === meta.proceso))) return;
-      setPdfRows(prev => prev.map(r => ({ ...llenarSinCliente(r, meta.proceso), _orig: r._orig || Object.fromEntries(CAMPOS_CLIENTE.map(k => [k, r[k] ?? ""])) })));
+      const objetivo = clienteFijo || CLIENTE_VACIO;
+      if (pdfRows.every(r => CAMPOS_CLIENTE.every(k => r[k] === objetivo[k]))) return;
+      setPdfRows(prev => prev.map(r => ({ ...llenarSinCliente(r, clienteFijo), _orig: r._orig || Object.fromEntries(CAMPOS_CLIENTE.map(k => [k, r[k] ?? ""])) })));
       setNoMaestro(null); setInconsist(null);
       setRowErrors(prev => Object.fromEntries(Object.entries(prev).filter(([k]) => !CAMPOS_CLIENTE.some(c => k.endsWith(`-${c}`)))));
       setError(prev => (/maestro de clientes/.test(prev) ? "" : prev));
     } else if (pdfRows.some(r => r._orig)) {
       setPdfRows(prev => prev.map(r => { if (!r._orig) return r; const { _orig, ...resto } = r; return { ...resto, ..._orig }; }));
     }
-  }, [sinCliente, meta.proceso, pdfRows]);
+  }, [sinCliente, clienteFijo, pdfRows, maestroVersion]);
 
   // Adjuntos del pedido (.zip, imágenes, QR): se suben al radicar
   const [adjuntos, setAdjuntos] = useState([]);
@@ -563,14 +584,14 @@ function CargaPedido({ modo = "CARGA", meta, showToast, onRadicada, onNuevo }) {
 
   // Campos obligatorios ("parametrizados"): si el PDF no los trae, se deben digitar
   // VARIOS, RAPPI y MP: TODOS los campos son obligatorios (incluye dirección, teléfono y departamento).
-  // LUEGO PAGO y FARMATODO: los datos del cliente se llenan con la palabra del motivo.
+  // LUEGO PAGO y FARMATODO: los datos del cliente se traen del maestro de clientes (27-nov).
   const OBLIGATORIOS = ["entrega", "destinatario", "nombre", "direccion", "telefono", "lugar", "departamento", "material", "ean", "cantidad", "um", "item", "bodega"];
   const faltaEn = (r, k) => OBLIGATORIOS.includes(k) && (k === "cantidad" ? !(parseFloat(r.cantidad) > 0) : !String(r[k] ?? "").trim());
 
   const exportPdfToExcel = async () => {
     if (pdfRows.length === 0 || enviandoPdf) return;
-    // Motivo sin cliente: asegura que los campos del cliente lleven la palabra del motivo
-    const filasRadicar = sinCliente ? pdfRows.map(r => llenarSinCliente(r, meta.proceso)) : pdfRows;
+    // Motivo con cliente fijo: asegura que los campos del cliente sean los del maestro
+    const filasRadicar = sinCliente ? pdfRows.map(r => llenarSinCliente(r, clienteFijo)) : pdfRows;
     if (solicitudYaGenerada) { if (showToast) showToast(`⚠ Solicitud ya radicada${fileName ? ` con: ${fileName}` : ""}`); setPdfPopup(true); return; }
     const metaErrs = {};
     if (!meta.area.trim()) metaErrs["pdf-area"] = true;
@@ -578,10 +599,20 @@ function CargaPedido({ modo = "CARGA", meta, showToast, onRadicada, onNuevo }) {
     if (!meta.solicitante.trim()) metaErrs["pdf-solicitante"] = true;
     const correoTrimmed = meta.correo ? meta.correo.trim() : "";
     if (!correoTrimmed || !correoTrimmed.includes("@")) metaErrs["pdf-correo"] = true;
+    // 27-nov: el cliente fijo del motivo debe existir en el maestro y no estar rechazado
+    if (sinCliente && !clienteFijo) {
+      if (showToast) showToast(`⚠ No se encontró el cliente «${etiquetaMotivo(meta.proceso)}» en el maestro de clientes. Créelo en Maestros › Clientes para poder radicar.`);
+      return;
+    }
+    if (sinCliente && esRechazado(clienteFijo.destinatario)) {
+      abrirRechazo(clienteFijo.destinatario);
+      if (showToast) showToast(`⚠ El cliente ${clienteFijo.nombre} fue rechazado por el supervisor: actualice sus datos antes de radicar.`);
+      return;
+    }
     const rErrs = {};
     filasRadicar.forEach((r, idx) => {
       OBLIGATORIOS.forEach(k => { if (faltaEn(r, k)) rErrs[`${idx}-${k}`] = true; });
-      if (sinCliente) return;   // LUEGO PAGO / FARMATODO: no se valida el cliente contra el maestro
+      if (sinCliente) return;   // LUEGO PAGO / FARMATODO: el cliente ya viene del maestro
       const m = BD_CLIENTES[String(r.destinatario || "").trim()];
       // Manual, plantilla Excel y PDF: el cliente debe existir en el maestro (o crearse con la lupa)
       if (r.destinatario && !m) rErrs[`${idx}-destinatario`] = true;
@@ -653,7 +684,7 @@ function CargaPedido({ modo = "CARGA", meta, showToast, onRadicada, onNuevo }) {
     if (enviandoPdf) return;
     const obs = observacion || "";
     setObsTexto(obs);
-    const filasRadicar = sinCliente ? pdfRows.map(r => llenarSinCliente(r, meta.proceso)) : pdfRows;
+    const filasRadicar = sinCliente ? pdfRows.map(r => llenarSinCliente(r, clienteFijo)) : pdfRows;
     // ── 1) Radicar en la base de datos (transacción única). Si falla, NO se genera Excel.
     if (!llavePdfRef.current) llavePdfRef.current = nuevaLlave();
     setEnviandoPdf(true);
@@ -709,7 +740,7 @@ function CargaPedido({ modo = "CARGA", meta, showToast, onRadicada, onNuevo }) {
     if (!consentimientoRef.current) { pedirConsentimiento("MANUAL"); return; }
     if (pdfRows.length) {
       const idx = pdfRows.length - 1;
-      const ultima = sinCliente ? llenarSinCliente(pdfRows[idx], meta.proceso) : pdfRows[idx];
+      const ultima = sinCliente ? llenarSinCliente(pdfRows[idx], clienteFijo) : pdfRows[idx];
       const faltan = OBLIGATORIOS.filter(k => faltaEn(ultima, k));
       if (faltan.length) {
         setRowErrors(prev => ({ ...prev, ...Object.fromEntries(faltan.map(k => [`${idx}-${k}`, true])) }));
@@ -739,6 +770,8 @@ function CargaPedido({ modo = "CARGA", meta, showToast, onRadicada, onNuevo }) {
     setPdfRows(prev => prev.map(r => String(r.destinatario || "").trim() === nit ? { ...r, ...datosMaestro(nuevo, m), inconsistenciaAceptada: false } : r));
     setRowErrors(prev => { const n = { ...prev }; pdfRows.forEach((r, i) => { if (String(r.destinatario || "").trim() === nit) { delete n[`${i}-destinatario`]; delete n[`${i}-nombre`]; } }); return n; });
     setRechazos(prev => prev.slice(1));
+    // Cliente fijo (Farmatodo / Luego Pago): se recarga el maestro para traer los datos corregidos
+    if (sinCliente) cargarDestinatarios({ forzar: true }).then(() => setMaestroVersion(v => v + 1)).catch(() => {});
     if (showToast) showToast(`✓ ${c.nombre} actualizado: quedó pendiente de revisión y ya puede radicar`);
   };
 
@@ -881,11 +914,16 @@ function CargaPedido({ modo = "CARGA", meta, showToast, onRadicada, onNuevo }) {
         {error && <div style={{ background: error.startsWith("⚠") ? "#FFFBEB" : "#FFF5F5", border: `1px solid ${error.startsWith("⚠") ? "#F6D860" : "#F5A0A0"}`, borderRadius:10, padding:"10px 14px", marginBottom:14, fontSize:12, color: error.startsWith("⚠") ? "#92600A" : "#C0392B", lineHeight:1.5 }}>{error}</div>}
         {(pdfRows.length > 0 || esManual) && (
           <>
-            {sinCliente && pdfRows.length > 0 && (
-              <div style={{ background:"#EFF6FF", border:"1px solid #BFDBFE", borderRadius:10, padding:"8px 12px", marginBottom:10, fontSize:12, color:"#1E3A8A" }}>
-                Motivo <b>{etiquetaMotivo(meta.proceso)}</b>: no se exigen datos del cliente. NIT, nombre, dirección, teléfono, ciudad y departamento se llenan con «{meta.proceso}».
+            {sinCliente && pdfRows.length > 0 && (clienteFijo ? (
+              <div style={{ background:"#EFF6FF", border:"1px solid #BFDBFE", borderRadius:10, padding:"8px 12px", marginBottom:10, fontSize:12, color:"#1E3A8A", lineHeight:1.5 }}>
+                Motivo <b>{etiquetaMotivo(meta.proceso)}</b>: los datos del cliente se traen del maestro de clientes — <b>{clienteFijo.nombre}</b> · NIT {clienteFijo.destinatario}.
+                {" "}Quedan bloqueados en las líneas 🔒; si algún dato está mal, corríjalo en <b>Maestros › Clientes</b>.
               </div>
-            )}
+            ) : (
+              <div style={{ background:"#FFF5F5", border:"1px solid #F5A0A0", borderRadius:10, padding:"8px 12px", marginBottom:10, fontSize:12, color:"#C0392B", lineHeight:1.5 }}>
+                ⚠ Motivo <b>{etiquetaMotivo(meta.proceso)}</b>: no se encontró el cliente «{meta.proceso}» en el maestro de clientes. Créelo en <b>Maestros › Clientes</b> para poder radicar.
+              </div>
+            ))}
             {!sinCliente && origenCarga !== "PDF" && !inconsist && inconsistenciasPendientes().length > 0 && (
               <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between", gap:8, background:"#FFF7ED", border:"1px solid #FDBA74", borderRadius:10, padding:"8px 12px", marginBottom:10, fontSize:12, color:"#9A3412" }}>
                 <span><b>{inconsistenciasPendientes().length} entrega{inconsistenciasPendientes().length !== 1 ? "s" : ""} con información inconsistente</b> con el maestro de clientes. Decida antes de radicar.</span>
@@ -917,18 +955,22 @@ function CargaPedido({ modo = "CARGA", meta, showToast, onRadicada, onNuevo }) {
                   <tr key={idx} style={{ borderBottom:"1px solid #F0F7F4" }}>
                     <td style={{ textAlign:"center", fontSize:11, color:"#9CB8AE", padding:"3px 4px" }}>{idx+1}</td>
                     {COLS_VISTA.map(c => {
+                      // 27-nov: datos del cliente fijo (Farmatodo / Luego Pago) → solo lectura
+                      const fijo = sinCliente && CAMPOS_CLIENTE.includes(c.key);
                       const amarillo = faltaEn(r, c.key) || rowErrors[`${idx}-${c.key}`];
-                      const fondo = amarillo ? "#FFF3BF" : "transparent";
+                      const fondo = amarillo ? "#FFF3BF" : fijo ? "#F2F5F4" : "transparent";
                       const borde = amarillo ? "1px solid #E5B935" : "1px solid transparent";
                       return (
                       <td key={c.key} style={{ padding:"3px" }}>
                         <div style={{ position:"relative" }}>
-                          <input type={c.numeric ? "number" : "text"} value={r[c.key] ?? ""} title={amarillo ? "Dato obligatorio: digítelo o búsquelo con la lupa" : ""} readOnly={solicitudYaGenerada}
+                          <input type={c.numeric ? "number" : "text"} value={r[c.key] ?? ""} readOnly={solicitudYaGenerada || fijo}
+                            title={fijo ? "Dato del maestro de clientes: se modifica en Maestros › Clientes" : amarillo ? "Dato obligatorio: digítelo o búsquelo con la lupa" : ""}
                             placeholder={esManual && c.libre ? "Opcional" : ""}
                             onChange={e => updatePdfRow(idx, c.key, c.key === "cantidad" || c.libre ? e.target.value : e.target.value.toUpperCase())}
-                            style={{ width:"100%", height:30, padding: c.lupa ? "0 26px 0 7px" : "0 7px", fontSize:12, border: borde, borderRadius:6, background: fondo, color:"#1a2e27", outline:"none", textAlign:c.numeric?"right":"left", boxSizing:"border-box" }}
-                            onFocus={e => { valorAlEntrar.current = String(r[c.key] ?? "").trim(); e.target.style.background = amarillo ? "#FFF3BF" : "#F2F8F5"; e.target.style.border = "1px solid #0F6E56"; }}
+                            style={{ width:"100%", height:30, padding: c.lupa && !fijo ? "0 26px 0 7px" : "0 7px", fontSize:12, border: borde, borderRadius:6, background: fondo, color: fijo ? "#44574F" : "#1a2e27", outline:"none", textAlign:c.numeric?"right":"left", boxSizing:"border-box", cursor: fijo ? "not-allowed" : undefined }}
+                            onFocus={e => { if (fijo) return; valorAlEntrar.current = String(r[c.key] ?? "").trim(); e.target.style.background = amarillo ? "#FFF3BF" : "#F2F8F5"; e.target.style.border = "1px solid #0F6E56"; }}
                             onBlur={e => {
+                              if (fijo) return;
                               e.target.style.background = fondo; e.target.style.border = borde;
                               if (c.key === "destinatario") confirmarNit(idx, e.target.value);
                               else if (c.key === "nombre") confirmarNombre(idx, e.target.value);
@@ -937,7 +979,7 @@ function CargaPedido({ modo = "CARGA", meta, showToast, onRadicada, onNuevo }) {
                               else if (rowErrors[`${idx}-${c.key}`] && String(e.target.value).trim()) marcar(idx, c.key, false);
                             }}
                           />
-                          {c.lupa && (
+                          {c.lupa && !fijo && (
                             <button type="button" title={c.lupa === "item" ? "Buscar en el maestro Item / EAN" : "Buscar en el maestro de destinatarios"}
                               onClick={() => setLupa({ tipo: c.lupa, idx, inicial: c.lupa === "item"
                                 ? (c.key === "ean" ? { ean: r.ean } : { item: (r.material || "").replace(/\s+/g, "").replace(/-(19|20)\d{2}$/, "") })
@@ -988,7 +1030,7 @@ function CargaPedido({ modo = "CARGA", meta, showToast, onRadicada, onNuevo }) {
       </div>
       {consent && <ConsentimientoPopup origen={consent.origen} trabajando={registrandoConsent} onAceptar={aceptarConsentimiento} onCancelar={() => !registrandoConsent && setConsent(null)} />}
       {obsPopup && <ObservacionGeneralPopup inicial={obsTexto} trabajando={enviandoPdf} onContinuar={radicar} onCancelar={() => !enviandoPdf && setObsPopup(false)} />}
-      {rechazos.length > 0 && !sinCliente && <ClienteRechazadoPopup key={rechazos[0]} nit={rechazos[0]} onCorregido={clienteCorregido} onCerrar={() => setRechazos(prev => prev.slice(1))} />}
+      {rechazos.length > 0 && <ClienteRechazadoPopup key={rechazos[0]} nit={rechazos[0]} onCorregido={clienteCorregido} onCerrar={() => setRechazos(prev => prev.slice(1))} />}
       {lupa && <BuscadorMaestro tipo={lupa.tipo} inicial={lupa.inicial} datosCrear={lupa.datosCrear} onElegir={elegirDeLupa} onCerrar={() => setLupa(null)} />}
       {noMaestro && !sinCliente && (
         <div style={{ position:"fixed", inset:0, zIndex:2500, background:"rgba(10,30,24,0.55)", display:"flex", alignItems:"center", justifyContent:"center", padding:16 }}>

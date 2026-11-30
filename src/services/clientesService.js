@@ -64,4 +64,22 @@ export const buscarPorNombre = (nombreBuscar) => {
   return Object.entries(BD_CLIENTES).find(([, v]) => normNombre(v.nombre).includes(q)) || null;
 };
 
+// 27-nov: cliente fijo de los motivos FARMATODO / LUEGO PAGO. Se busca por nombre
+// en el maestro: 1) nombre exacto («LUEGO PAGO»); 2) nombre que empieza por la
+// palabra («FARMATODO COLOMBIA S A»); 3) nombre que la contiene. Si hay varios,
+// gana el aprobado y, entre ellos, el de nombre más corto (el principal).
+// Devuelve [nit, datos] | null.
+export const clienteDeMotivo = (motivo) => {
+  const q = normNombre(motivo);
+  if (!q) return null;
+  const todos = Object.entries(BD_CLIENTES);
+  const exacto = todos.find(([, v]) => normNombre(v.nombre) === q);
+  if (exacto) return exacto;
+  const empiezan = todos.filter(([, v]) => normNombre(v.nombre).startsWith(q + " "));
+  const candidatos = empiezan.length ? empiezan : todos.filter(([, v]) => normNombre(v.nombre).includes(q));
+  if (!candidatos.length) return null;
+  const peso = (v) => (v.estado_revision === "APROBADO" ? 0 : 1);
+  return [...candidatos].sort(([na, a], [nb, b]) => peso(a) - peso(b) || String(a.nombre).length - String(b.nombre).length || na.localeCompare(nb))[0];
+};
+
 export { BD_CLIENTES };

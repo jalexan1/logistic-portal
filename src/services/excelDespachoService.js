@@ -36,22 +36,41 @@ export const COLUMNAS_DESPACHO = [
 ];
 
 // 10-nov: «Motivo» pasa a la PRIMERA columna en CARGA A WMS, CARGA LIBRO 1 y TABLERO CONTROL
+// 27-nov: la columna «Entrega» se renombra «Factura» y lleva la factura de la línea (facturaLinea)
 const COLUMNAS_WMS = [
   ["Motivo", "motivo", 14],
-  ["Entrega", "entrega", 16], ["Destinatario (NIT)", "nit", 16], ["Nombre destinatario", "nombre", 32],
+  ["Factura", "factura", 16], ["Destinatario (NIT)", "nit", 16], ["Nombre destinatario", "nombre", 32],
   ["Ciudad", "ciudad", 16], ["Ean", "ean", 16], ["Cantidad entrega", "cantidad", 14],
   ["UM", "um", 6], ["item", "item", 14], ["bodega", "bodega", 8],   // item = NIT (24-nov)
 ];
 
 const COLUMNAS_LIBRO1 = [
   ["Motivo", 14],
-  ["ENTREGA", 16], ["SKU", 8], ["CANTIDAD", 10], ["Destinatario (NIT)", 16], ["Nombre destinatario", 32],
+  ["Factura", 16], ["SKU", 8], ["CANTIDAD", 10], ["Destinatario (NIT)", 16], ["Nombre destinatario", 32],
   ["Direccion", 28], ["Telefono", 16], ["Ciudad", 16], ["Departamento", 16],
 ];
 
 const texto = (v) => (v === null || v === undefined ? "" : String(v));
 const numero = (v) => { const n = Number(v); return Number.isFinite(n) ? n : 0; };
 const itemValor = (v) => { const n = parseInt(v, 10); return Number.isFinite(n) ? n : texto(v); };
+
+// ── Factura de la línea (27-nov) ─────────────────────────────────────────
+// Misma regla que despachos.fn_factura_linea (SQL 038), que la guarda en
+// solicitud_lineas.numero_solicitud_2 al radicar:
+//   · motivo FARMATODO o LUEGO PAGO      → la ENTREGA
+//   · entrega que empieza por FVE        → la ENTREGA
+//   · entrega numérica (solo dígitos)    → la ENTREGA
+//   · cualquier otro caso                → el consecutivo DSE de la solicitud
+// Las 4 hojas usan el MISMO valor por línea: el guardado en la base; esta
+// función solo se usa si la línea no lo trae (por ejemplo, filas de pantalla).
+const MOTIVOS_FACTURA_ENTREGA = ["FARMATODO", "LUEGO PAGO"];
+export function facturaLinea(proceso, entrega, numero) {
+  const e = texto(entrega).trim();
+  if (MOTIVOS_FACTURA_ENTREGA.includes(texto(proceso).trim().toUpperCase())) return e;
+  if (e.slice(0, 3).toUpperCase() === "FVE") return e;
+  if (/^[0-9]+$/.test(e)) return e;
+  return texto(numero);
+}
 
 /**
  * Línea en el formato del servicio. Acepta filas de la base
@@ -60,8 +79,10 @@ const itemValor = (v) => { const n = parseInt(v, 10); return Number.isFinite(n) 
  */
 export function normalizarLinea(l, enc = {}) {
   const radicadaAt = l.radicada_at || enc.radicadaAt;
+  const numeroSol = texto(l.numero || l.solicitud_numero || enc.numero);
   return {
-    numero:       texto(l.numero || l.solicitud_numero || enc.numero),
+    numero:       numeroSol,
+    factura:      texto(l.numero_solicitud_2) || facturaLinea(l.proceso ?? enc.proceso, l.entrega, numeroSol),
     fechaHora:    enc.fechaHora || (radicadaAt ? fechaHoraBogota(radicadaAt) : ""),
     area:         texto(l.area_solicitante ?? enc.area),
     solicitante:  texto(l.solicitante_nombre ?? enc.solicitante),
@@ -88,9 +109,9 @@ export function normalizarLinea(l, enc = {}) {
 
 // ── Hojas ────────────────────────────────────────────────────────────────
 export function hojaDespacho(lineas, { conSolicitud = false, conConsentimiento = false } = {}) {
-  // Bloque / histórico: N° SOLICITUD y, enseguida, las dos observaciones (10-nov)
+  // Bloque / histórico: FACTURA (antes «N° SOLICITUD», 27-nov) y, enseguida, las dos observaciones (10-nov)
   let cols = conSolicitud
-    ? [COLUMNAS_DESPACHO[0], { titulo: "N° SOLICITUD", campo: "numero", ancho: 18 },
+    ? [COLUMNAS_DESPACHO[0], { titulo: "FACTURA", campo: "factura", ancho: 18 },
        { titulo: "OBSERVACION PEDIDO", campo: "observacionGeneral", ancho: 34 },
        { titulo: "OBSERVACION LINEA", campo: "observaciones", ancho: 34 },
        ...COLUMNAS_DESPACHO.slice(1)]
@@ -113,11 +134,14 @@ export function hojaWms(lineas) {
   return ws;
 }
 
-// Una fila por ENTREGA (+ destinatario): SKU = artículos distintos, CANTIDAD = suma
+// 27-nov: una fila por FACTURA (antes por ENTREGA): SKU = artículos distintos,
+// CANTIDAD = suma. Dos solicitudes con la misma entrega (p. ej. «OBSEQUIOS»)
+// quedan en filas distintas porque cada una tiene su factura (DSE).
+// Si una misma factura tuviera dos destinatarios, se separan para no perder el NIT.
 export function filasLibro1(lineas) {
   const grupos = new Map();
   lineas.forEach(l => {
-    const k = `${l.entrega}¦${l.nit}`;
+    const k = `${l.factura}¦${l.nit}`;
     const g = grupos.get(k) || { ...l, skus: new Set(), total: 0 };
     g.skus.add(l.sku); g.total += l.cantidad;
     if (!g.direccion && l.direccion) g.direccion = l.direccion;
@@ -125,7 +149,7 @@ export function filasLibro1(lineas) {
     if (!g.departamento && l.departamento) g.departamento = l.departamento;
     grupos.set(k, g);
   });
-  return [...grupos.values()].map(g => [g.motivo, g.entrega, g.skus.size, g.total, g.nit, g.nombre, g.direccion, g.telefono, g.ciudad, g.departamento]);
+  return [...grupos.values()].map(g => [g.motivo, g.factura, g.skus.size, g.total, g.nit, g.nombre, g.direccion, g.telefono, g.ciudad, g.departamento]);
 }
 
 export function hojaLibro1(lineas) {
@@ -192,10 +216,10 @@ export function descargarExcelPlantilla({ area, numero, lineas }) {
 
 // ── Excel de bloque / histórico: UN archivo con 4 hojas (fase 7) ─────────
 //   DESPACHO · CARGA A WMS · CARGA LIBRO 1 · TABLERO CONTROL
-// TABLERO CONTROL: una fila por línea del pedido (FACTURA = Entrega).
+// TABLERO CONTROL: una fila por línea del pedido. 27-nov: FACTURA = factura de la línea (antes la Entrega).
 const COLUMNAS_TABLERO = [
   ["MOTIVO", "motivo", 14],   // 10-nov: primera columna
-  ["FECHA Y HORA", "fechaHora", 17], ["FACTURA", "entrega", 16], ["NIT", "nit", 14],
+  ["FECHA Y HORA", "fechaHora", 17], ["FACTURA", "factura", 16], ["NIT", "nit", 14],
   ["NOMBRE", "nombre", 32], ["SKU", "sku", 16], ["CANTIDAD", "cantidad", 10],
   ["DIRECCION", "direccion", 30], ["TELEFONO", "telefono", 15], ["CIUDAD", "ciudad", 16],
   ["DEPARTAMENTO", "departamento", 16],
