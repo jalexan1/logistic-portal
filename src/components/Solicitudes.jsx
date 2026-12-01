@@ -22,14 +22,16 @@
 // línea (también los que no se ven: factura, nombre del adjunto, N° pedido de
 // origen, motivo de anulación, observación completa) y se suma a los filtros
 // de columna. «Marcar todas» respeta filtros + búsqueda.
+// 01-dic: la misma búsqueda en «Bloques procesados»: datos del bloque + las
+// líneas de sus solicitudes (N° solicitud, entrega, factura, NIT, cliente, SKU…).
 // ─────────────────────────────────────────────────────────────────────────
 import React, { useEffect, useMemo, useState, useCallback, useRef, useDeferredValue } from "react";
 import { useAuth } from "./auth/authContext";
 import {
   listarLineasSolicitudes, obtenerEventos,
-  procesarLote, listarLotes, obtenerLineasLote, revertirLote, nuevaLlave, anularSolicitud,
+  procesarLote, listarLotes, obtenerLineasLote, revertirLote, nuevaLlave, anularSolicitud, listarLineasDeLotes,
 } from "../services/solicitudesService";
-import { COLUMNAS_LINEAS, filtrarLineas, valorCelda } from "../utils/tablaLineas";
+import { COLUMNAS_LINEAS, filtrarLineas, valorCelda, etiquetaMotivo } from "../utils/tablaLineas";
 import Paginador from "./Paginador";
 import AdjuntosBoton from "./AdjuntosBoton";
 import { listarAdjuntos } from "../services/adjuntosService";
@@ -49,6 +51,31 @@ const camposBusqueda = (f) => [
   ["N° pedido origen", f.numero_pedido_origen],
   ["Motivo de anulación", f.motivo_anulacion],
 ];
+
+// 01-dic: búsqueda en «Bloques procesados» → datos del bloque + sus líneas
+const VISIBLES_LOTE = new Set(["Bloque", "Procesado el", "Por", "Comentario"]);
+const CAMPOS_LINEA_LOTE = [
+  ["N° solicitud", "solicitud_numero"], ["Entrega", "entrega"], ["Factura", "numero_solicitud_2"], ["NIT", "destinatario_nit"],
+  ["Cliente", "destinatario_nombre"], ["Dirección", "destinatario_direccion"], ["Ciudad", "destinatario_ciudad"],
+  ["Departamento", "destinatario_departamento"], ["Teléfono", "destinatario_telefono"], ["SKU", "material"], ["EAN", "ean"],
+  ["Solicitante", "solicitante_nombre"], ["N° pedido origen", "numero_pedido_origen"], ["Obs. pedido", "observacion_general"], ["Obs. línea", "observacion_linea"],
+];
+const camposLote = (l, lineas) => {
+  const campos = [
+    ["Bloque", l.numero], ["Procesado el", fechaHoraBogota(l.procesado_at)], ["Por", l.procesado_por],
+    ["Comentario", l.revertido_at ? `Revertido el ${fechaHoraBogota(l.revertido_at)}: ${l.motivo_reversion}` : l.comentario],
+  ];
+  const vistos = new Set();
+  (lineas || []).forEach(li => {
+    [...CAMPOS_LINEA_LOTE, ["Motivo", "proceso"]].forEach(([etq, k]) => {
+      const v = k === "proceso" ? etiquetaMotivo(li.proceso) : li[k];
+      if (v === null || v === undefined || v === "") return;
+      const llave = etq + "¦" + v;
+      if (!vistos.has(llave)) { vistos.add(llave); campos.push([etq, v]); }
+    });
+  });
+  return campos;
+};
 // Estados vigentes (los que se pueden filtrar y asignar)
 const ESTADO_UI = {
   RADICADA:  { label: "Radicada",  color: "#2563EB", bg: "#EFF6FF" },
@@ -153,6 +180,12 @@ export default function Solicitudes({ isMobile }) {
   const [lotes, setLotes]       = useState([]);
   const [cargandoLotes, setCargandoLotes] = useState(false);
   const [bajandoLote, setBajandoLote] = useState(null);
+  // 01-dic: búsqueda inteligente en «Bloques procesados» (las líneas se leen al buscar por primera vez)
+  const [busqLotes, setBusqLotes] = useState("");
+  const busqLotesDiferida = useDeferredValue(busqLotes);
+  const terminosLotes = useMemo(() => prepararBusqueda(busqLotesDiferida), [busqLotesDiferida]);
+  const [lineasLotes, setLineasLotes] = useState(null);   // null = sin leer · Map lote_id → líneas
+  const lecturaLotesRef = useRef({ version: 0, enCurso: false });
   const [reversion, setReversion] = useState(null); // lote a revertir
   const [motivo, setMotivo]     = useState("");
   const [revirtiendo, setRevirtiendo] = useState(false);
@@ -189,13 +222,43 @@ export default function Solicitudes({ isMobile }) {
   const cargarLotes = useCallback(async () => {
     if (!veBloques || rangoInvalido || rangoExcedido) { setLotes([]); return; }
     setCargandoLotes(true);
-    try { setLotes(await listarLotes({ desde: filtros.desde, hasta: filtros.hasta })); }
+    try {
+      setLotes(await listarLotes({ desde: filtros.desde, hasta: filtros.hasta }));
+      lecturaLotesRef.current = { version: lecturaLotesRef.current.version + 1, enCurso: false };
+      setLineasLotes(null);   // bloques nuevos: sus líneas se vuelven a leer al buscar
+    }
     catch (e) { aviso("⚠ " + e.message); }
     finally { setCargandoLotes(false); }
   }, [filtros.desde, filtros.hasta, veBloques, rangoInvalido, rangoExcedido]);
 
   useEffect(() => { cargar(); }, [cargar]);
   useEffect(() => { if (verLotes) cargarLotes(); }, [verLotes, cargarLotes]);
+
+  // 01-dic: primera búsqueda en «Bloques procesados» → líneas de los bloques listados
+  useEffect(() => {
+    const lect = lecturaLotesRef.current;
+    if (!verLotes || !terminosLotes.length || lineasLotes || lect.enCurso || !lotes.length) return;
+    lect.enCurso = true;
+    const version = lect.version;
+    const vigente = () => lecturaLotesRef.current.version === version;
+    listarLineasDeLotes(lotes.filter(l => !l.revertido_at).map(l => l.id))
+      .then(ls => {
+        if (!vigente()) return;
+        const m = new Map();
+        ls.forEach(li => { if (!m.has(li.lote_id)) m.set(li.lote_id, []); m.get(li.lote_id).push(li); });
+        setLineasLotes(m);
+      })
+      .catch(e => { if (vigente()) { setLineasLotes(new Map()); aviso("⚠ No se pudieron leer las líneas de los bloques para la búsqueda: " + e.message); } })
+      .finally(() => { if (vigente()) lecturaLotesRef.current.enCurso = false; });
+  }, [verLotes, terminosLotes.length, lineasLotes, lotes]);
+  const leyendoLineasLotes = verLotes && terminosLotes.length > 0 && lotes.length > 0 && !lineasLotes;
+  const coincidenciasLotes = useMemo(() => {
+    const m = new Map();
+    if (!terminosLotes.length) return m;
+    lotes.forEach(l => { const h = buscarEnCampos(camposLote(l, lineasLotes?.get(l.id)), terminosLotes); if (h) m.set(l.id, h); });
+    return m;
+  }, [lotes, lineasLotes, terminosLotes]);
+  const lotesVisibles = terminosLotes.length ? lotes.filter(l => coincidenciasLotes.has(l.id)) : lotes;
 
   // ── Solicitudes (encabezados) armadas desde las líneas ──
   const solicitudes = useMemo(() => {
@@ -530,11 +593,18 @@ export default function Solicitudes({ isMobile }) {
       {/* ── Bloques procesados (historial + re-descarga) ── */}
       {veBloques && (
         <div style={{ background: "#fff", border: "1px solid #E2EDE9", borderRadius: 14, overflow: "hidden", marginTop: 14 }}>
-          <div onClick={() => setVerLotes(v => !v)} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, padding: "11px 16px", cursor: "pointer", background: verLotes ? "#F7FCF9" : "#fff" }}>
+          <div onClick={() => setVerLotes(v => !v)} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap", padding: "11px 16px", cursor: "pointer", background: verLotes ? "#F7FCF9" : "#fff" }}>
             <div>
               <div style={{ fontSize: 13, fontWeight: 700, color: "#1a2e27" }}>Bloques procesados</div>
               <div style={{ fontSize: 11, color: "#6B8F80" }}>Cada bloque guarda su Excel consolidado · mismo rango de fechas de los filtros</div>
             </div>
+            {/* 01-dic: búsqueda inteligente de bloques (no abre/cierra la sección al hacer clic) */}
+            {verLotes && lotes.length > 0 && (
+              <div onClick={e => e.stopPropagation()} style={{ flex: "1 1 300px", display: "flex", justifyContent: "center", minWidth: 0, cursor: "default" }}>
+                <BusquedaInteligente valor={busqLotes} onChange={setBusqLotes} ancho={320} placeholder="Búsqueda inteligente: bloque, DSE, entrega, factura, NIT…"
+                  resumen={!terminosLotes.length ? "" : leyendoLineasLotes ? "Buscando también en las líneas…" : lotesVisibles.length ? `${lotesVisibles.length} de ${lotes.length} bloque${lotes.length !== 1 ? "s" : ""} coincide${lotesVisibles.length !== 1 ? "n" : ""}` : "Sin coincidencias"} />
+              </div>
+            )}
             <span style={{ ...btnSec, padding: "6px 12px" }}>{verLotes ? "Ocultar" : "Mostrar"}</span>
           </div>
           {verLotes && (
@@ -547,18 +617,34 @@ export default function Solicitudes({ isMobile }) {
                     {["Bloque", "Procesado el", "Por", "Solicitudes", "Líneas", "Unidades", "Comentario", ""].map((h, i) => (
                       <th key={i} style={{ padding: "8px 10px", fontSize: 10, fontWeight: 600, textTransform: "uppercase", letterSpacing: ".06em", textAlign: i >= 3 && i <= 5 ? "right" : "left", whiteSpace: "nowrap" }}>{h}</th>))}
                   </tr></thead>
-                  <tbody>{lotes.map(l => {
+                  <tbody>
+                  {lotesVisibles.length === 0 && (
+                    <tr><td colSpan={8} style={{ ...tdL, textAlign: "center", color: "#9CB8AE", padding: 16 }}>{leyendoLineasLotes ? "Buscando también en las líneas de los bloques…" : `Ningún bloque contiene «${busqLotes.trim()}».`}</td></tr>
+                  )}
+                  {lotesVisibles.map(l => {
                     const revertido = Boolean(l.revertido_at);
+                    // 01-dic: coincidencias en datos que no se ven (líneas del bloque) → nota bajo el número
+                    const halladas = coincidenciasLotes.get(l.id) || [];
+                    const bastaVisible = terminosLotes.length > 0 && buscarEnCampos(halladas.filter(([etq]) => VISIBLES_LOTE.has(etq)), terminosLotes);
+                    const ocultos = bastaVisible ? [] : halladas.filter(([etq], j, arr) => !VISIBLES_LOTE.has(etq) && arr.findIndex(([e2, v2]) => !VISIBLES_LOTE.has(e2) && String(v2) === String(arr[j][1])) === j);
+                    const R = (t) => <Resaltar texto={t} terminos={terminosLotes} />;
                     return (
-                      <tr key={l.id} style={{ borderTop: "1px solid #F0F7F4", opacity: revertido ? 0.6 : 1 }}>
-                        <td style={{ ...tdL, fontWeight: 700, color: "#0F6E56" }}>{l.numero}</td>
-                        <td style={tdL}>{fechaHoraBogota(l.procesado_at)}</td>
-                        <td style={tdL}>{l.procesado_por}</td>
+                      <tr key={l.id} style={{ borderTop: "1px solid #F0F7F4", opacity: revertido ? 0.6 : 1, background: terminosLotes.length ? "#FFFDF3" : undefined }}>
+                        <td style={{ ...tdL, fontWeight: 700, color: "#0F6E56" }}>
+                          {R(l.numero)}
+                          {ocultos.length > 0 && (
+                            <div title={ocultos.map(([e, x]) => `${e}: ${x}`).join("\n")} style={{ fontSize: 10.5, fontWeight: 500, color: "#8A6D00", marginTop: 2, maxWidth: 240, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                              ↳ {ocultos[0][0]}: {R(ocultos[0][1])}{ocultos.length > 1 ? ` (+${ocultos.length - 1})` : ""}
+                            </div>
+                          )}
+                        </td>
+                        <td style={tdL}>{R(fechaHoraBogota(l.procesado_at))}</td>
+                        <td style={tdL}>{R(l.procesado_por)}</td>
                         <td style={{ ...tdL, textAlign: "right" }}>{num(l.total_solicitudes)}</td>
                         <td style={{ ...tdL, textAlign: "right" }}>{num(l.total_lineas)}</td>
                         <td style={{ ...tdL, textAlign: "right" }}>{num(l.total_unidades)}</td>
                         <td style={{ ...tdL, whiteSpace: "normal", maxWidth: 240, color: revertido ? "#C0392B" : "#44574F" }}>
-                          {revertido ? `Revertido el ${fechaHoraBogota(l.revertido_at)}: ${l.motivo_reversion}` : (l.comentario || "")}
+                          {R(revertido ? `Revertido el ${fechaHoraBogota(l.revertido_at)}: ${l.motivo_reversion}` : (l.comentario || ""))}
                         </td>
                         <td style={{ ...tdL, textAlign: "right" }}>
                           {!revertido && (

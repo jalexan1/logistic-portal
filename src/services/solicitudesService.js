@@ -169,6 +169,26 @@ export async function obtenerLineasLote(loteId) {
   return todas;
 }
 
+// 01-dic: líneas de VARIOS bloques (búsqueda inteligente de «Bloques procesados»).
+// Una consulta por cada 100 bloques, paginada de a 1000. → [líneas con lote_id]
+export async function listarLineasDeLotes(loteIds) {
+  const ids = [...new Set(loteIds)].filter(Boolean);
+  const PAGINA = 1000, todas = [];
+  for (let i = 0; i < ids.length; i += 100) {
+    for (let desde = 0; ; desde += PAGINA) {
+      const { data, error } = await despachos().from("vw_lote_lineas")
+        .select("lote_id,solicitud_numero,solicitante_nombre,numero_pedido_origen,linea_id,entrega,numero_solicitud_2,destinatario_nit,destinatario_nombre,destinatario_direccion,destinatario_ciudad,destinatario_departamento,destinatario_telefono,material,ean,proceso,observacion_linea,observacion_general")
+        .in("lote_id", ids.slice(i, i + 100))
+        .order("lote_id").order("linea_id")
+        .range(desde, desde + PAGINA - 1);
+      if (error) throw new Error(mensajeError(error));
+      todas.push(...data);
+      if (data.length < PAGINA) break;
+    }
+  }
+  return todas;
+}
+
 /** Solo administrador: devuelve a RADICADA todas las solicitudes del bloque. */
 /**
  * 10-nov (SQL 035): anula una solicitud RADICADA. Motivo obligatorio de más de 10 caracteres.
