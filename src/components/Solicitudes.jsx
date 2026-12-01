@@ -18,8 +18,12 @@
 //   El bloque queda en "Bloques procesados" para volver a descargar su Excel;
 //   un administrador puede revertirlo (las solicitudes vuelven a Radicada).
 // Lectura desde despachos.vw_solicitud_lineas (RLS aplica según el rol).
+// 01-dic: «Búsqueda inteligente» sobre la tabla: busca en TODOS los campos de la
+// línea (también los que no se ven: factura, nombre del adjunto, N° pedido de
+// origen, motivo de anulación, observación completa) y se suma a los filtros
+// de columna. «Marcar todas» respeta filtros + búsqueda.
 // ─────────────────────────────────────────────────────────────────────────
-import React, { useEffect, useMemo, useState, useCallback, useRef } from "react";
+import React, { useEffect, useMemo, useState, useCallback, useRef, useDeferredValue } from "react";
 import { useAuth } from "./auth/authContext";
 import {
   listarLineasSolicitudes, obtenerEventos,
@@ -32,7 +36,19 @@ import { listarAdjuntos } from "../services/adjuntosService";
 import { fechaHoraBogota, isoFechaBogota } from "../utils/fechas";
 import { descargarExcelBloque } from "../services/excelDespachoService";
 import { cargarParametros, diasRango, PARAMETROS_DEFECTO } from "../services/parametrosService";
+import BusquedaInteligente, { Resaltar } from "./BusquedaInteligente";
+import { prepararBusqueda, buscarEnCampos } from "../utils/busquedaInteligente";
 
+// 01-dic: campos de la línea para la búsqueda inteligente → [[etiqueta, valor], …]
+// Todas las columnas de la tabla + los que no se ven en pantalla.
+const CAMPOS_OCULTOS = new Set(["Factura", "Adjunto", "N° pedido origen", "Motivo de anulación", "Obs. pedido", "Obs. línea"]);
+const camposBusqueda = (f) => [
+  ...COLUMNAS_LINEAS.filter(c => c.key !== "adjuntos").map(c => [c.titulo, valorCelda(f, c.key)]),
+  ["Factura", f.numero_solicitud_2],
+  ["Adjunto", (f.adjuntos || []).map(a => a.nombre).join(" · ")],
+  ["N° pedido origen", f.numero_pedido_origen],
+  ["Motivo de anulación", f.motivo_anulacion],
+];
 // Estados vigentes (los que se pueden filtrar y asignar)
 const ESTADO_UI = {
   RADICADA:  { label: "Radicada",  color: "#2563EB", bg: "#EFF6FF" },
@@ -119,6 +135,9 @@ export default function Solicitudes({ isMobile }) {
 
   // Filtros por columna + paginación (5, 10, 15, 30, 50, 80, 150 · arranca en 10)
   const [filtrosCol, setFiltrosCol] = useState({});
+  const [busqueda, setBusqueda] = useState("");          // 01-dic: búsqueda inteligente
+  const busquedaDiferida = useDeferredValue(busqueda);
+  const terminos = useMemo(() => prepararBusqueda(busquedaDiferida), [busquedaDiferida]);
   const [pagina, setPagina] = useState(1);
   const [porPagina, setPorPagina] = useState(10);
 
@@ -194,7 +213,12 @@ export default function Solicitudes({ isMobile }) {
   }, [datos]);
 
   // ── Filtros por columna y página visible ──
-  const filtradas = useMemo(() => filtrarLineas(datos, filtrosCol), [datos, filtrosCol]);
+  // 01-dic: filtros de columna Y búsqueda inteligente (las dos se suman)
+  const filtradas = useMemo(() => {
+    const porColumna = filtrarLineas(datos, filtrosCol);
+    return terminos.length ? porColumna.filter(f => buscarEnCampos(camposBusqueda(f), terminos)) : porColumna;
+  }, [datos, filtrosCol, terminos]);
+  const buscar = (v) => { setBusqueda(v); setPagina(1); };
   const hayFiltrosCol = Object.values(filtrosCol).some(v => String(v || "").trim());
   // Al cambiar filtros, filas por página o datos se vuelve a la página 1
   const filtrarCol = (key, valor) => { setFiltrosCol(f => ({ ...f, [key]: valor })); setPagina(1); };
@@ -338,7 +362,7 @@ export default function Solicitudes({ isMobile }) {
         <div>
           <div style={{ fontSize: 18, fontWeight: 700, color: "#1a2e27" }}>{esSolicitante ? "Mis solicitudes" : "Solicitudes radicadas"}</div>
           <div style={{ fontSize: 12, color: "#6B8F80" }}>
-            {plural(resumen.solicitudes, "solicitud", "solicitudes")} · {plural(resumen.lineas, "línea", "líneas")} · {num(resumen.unidades)} unidades{hayFiltrosCol ? " (filtrado)" : ""}
+            {plural(resumen.solicitudes, "solicitud", "solicitudes")} · {plural(resumen.lineas, "línea", "líneas")} · {num(resumen.unidades)} unidades{hayFiltrosCol || terminos.length ? " (filtrado)" : ""}
           </div>
         </div>
         <div style={{ display: "flex", gap: 8 }}>
@@ -367,13 +391,18 @@ export default function Solicitudes({ isMobile }) {
 
       <div style={{ background: "#fff", border: "1px solid #E2EDE9", borderRadius: 14, overflow: "hidden" }}>
         {/* Encabezado de la lista: cuántas radicadas hay para marcar */}
-        {puedeOperar && !cargando && datos.length > 0 && (
-          <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "8px 16px", background: "#F7FCF9", borderBottom: "1px solid #E2EDE9", fontSize: 11.5, color: "#44574F" }}>
-            {seleccionables.length === 0
-              ? "No hay solicitudes Radicadas en esta lista."
-              : sel.size > 0
-                ? <><b>{plural(sel.size, "solicitud marcada", "solicitudes marcadas")}</b> · la casilla del encabezado marca las {num(seleccionables.length)} radicadas que cumplen los filtros (todas las páginas).</>
-                : <>Marque con la casilla de la izquierda las solicitudes a procesar. La del encabezado marca las {num(seleccionables.length)} radicadas que cumplen los filtros.</>}
+        {!cargando && datos.length > 0 && (
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap", padding: "7px 16px", background: "#F7FCF9", borderBottom: "1px solid #E2EDE9", fontSize: 11.5, color: "#44574F" }}>
+            <div style={{ flex: "1 1 360px", minWidth: 0 }}>
+              {!puedeOperar ? "Use la búsqueda inteligente o los filtros de cada columna."
+                : seleccionables.length === 0
+                ? "No hay solicitudes Radicadas en esta lista."
+                : sel.size > 0
+                  ? <><b>{plural(sel.size, "solicitud marcada", "solicitudes marcadas")}</b> · la casilla del encabezado marca las {num(seleccionables.length)} radicadas que cumplen los filtros{terminos.length ? " y la búsqueda" : ""} (todas las páginas).</>
+                  : <>Marque con la casilla de la izquierda las solicitudes a procesar. La del encabezado marca las {num(seleccionables.length)} radicadas que cumplen los filtros{terminos.length ? " y la búsqueda" : ""}.</>}
+            </div>
+            <BusquedaInteligente valor={busqueda} onChange={buscar} ancho={330}
+              resumen={terminos.length ? (filtradas.length ? `${plural(resumen.solicitudes, "solicitud", "solicitudes")} · ${plural(resumen.lineas, "línea", "líneas")}` : "Sin coincidencias") : ""} />
           </div>
         )}
 
@@ -397,7 +426,7 @@ export default function Solicitudes({ isMobile }) {
                     {puedeOperar && (
                       <th style={{ ...th, ...fijaIzq("#F7FCF9"), padding: "2px 7px" }}>
                         <Casilla marcada={todasMarcadas} parcial={seleccionables.some(s => sel.has(s.id))} deshabilitada={seleccionables.length === 0}
-                          onChange={marcarTodas} titulo="Marcar o desmarcar todas las solicitudes Radicadas que cumplen los filtros" />
+                          onChange={marcarTodas} titulo="Marcar o desmarcar todas las solicitudes Radicadas que cumplen los filtros y la búsqueda" />
                       </th>
                     )}
                     {COLUMNAS_LINEAS.map(c => <th key={c.key} style={{ ...th, textAlign: c.num ? "right" : c.centro ? "center" : "left" }}>{c.titulo}</th>)}
@@ -424,7 +453,7 @@ export default function Solicitudes({ isMobile }) {
                 </thead>
                 <tbody>
                   {visibles.length === 0 && (
-                    <tr><td colSpan={COLUMNAS_LINEAS.length + (puedeOperar ? 2 : 1)} style={{ ...tdC, textAlign: "center", color: "#9CB8AE", padding: 18 }}>Ninguna línea cumple los filtros.</td></tr>
+                    <tr><td colSpan={COLUMNAS_LINEAS.length + (puedeOperar ? 2 : 1)} style={{ ...tdC, textAlign: "center", color: "#9CB8AE", padding: 18 }}>{terminos.length ? `Ninguna línea coincide con «${busqueda.trim()}»${hayFiltrosCol ? " y los filtros de columna" : ""}.` : "Ninguna línea cumple los filtros."}</td></tr>
                   )}
                   {visibles.map((f, i) => {
                     const est = uiEstado(f.estado_codigo, f.estado_nombre);
@@ -433,6 +462,11 @@ export default function Solicitudes({ isMobile }) {
                     const primeraDeSolicitud = i === 0 || visibles[i - 1].solicitud_id !== f.solicitud_id;
                     const fondo = marcada ? "#EAF7F1" : primeraDeSolicitud ? "#fff" : "#FCFEFD";
                     const bordeSup = primeraDeSolicitud && i > 0 ? "2px solid #DCEAE4" : undefined;
+                    // 01-dic: coincidencias en campos que no se ven → nota bajo el N° de solicitud
+                    // (solo si lo visible no basta para explicar la coincidencia; sin valores repetidos)
+                    const halladas = terminos.length ? (buscarEnCampos(camposBusqueda(f), terminos) || []) : [];
+                    const bastaVisible = terminos.length > 0 && buscarEnCampos(halladas.filter(([etq]) => !CAMPOS_OCULTOS.has(etq)), terminos);
+                    const ocultos = bastaVisible ? [] : halladas.filter(([etq], j, arr) => CAMPOS_OCULTOS.has(etq) && arr.findIndex(([e2, v2]) => CAMPOS_OCULTOS.has(e2) && String(v2) === String(arr[j][1])) === j);
                     return (
                       <tr key={f.linea_id} style={{ background: fondo }}>
                         {puedeOperar && (
@@ -458,7 +492,12 @@ export default function Solicitudes({ isMobile }) {
                           );
                           return (
                             <td key={c.key} title={String(v)} style={{ ...tdC, borderTop: bordeSup, textAlign: c.num ? "right" : "left", fontWeight: c.fuerte ? 700 : 400, color: c.fuerte ? "#0F6E56" : (v === "" ? "#C9D6D0" : "#1a2e27") }}>
-                              {c.num ? num(v) : (v === "" ? "—" : v)}
+                              {c.num ? num(v) : (v === "" ? "—" : <Resaltar texto={v} terminos={terminos} />)}
+                              {c.key === "numero" && ocultos.length > 0 && (
+                                <div title={ocultos.map(([e, x]) => `${e}: ${x}`).join("\n")} style={{ fontSize: 10.5, fontWeight: 500, color: "#8A6D00", marginTop: 1, overflow: "hidden", textOverflow: "ellipsis" }}>
+                                  ↳ {ocultos[0][0]}: <Resaltar texto={ocultos[0][1]} terminos={terminos} />{ocultos.length > 1 ? ` (+${ocultos.length - 1})` : ""}
+                                </div>
+                              )}
                             </td>
                           );
                         })}

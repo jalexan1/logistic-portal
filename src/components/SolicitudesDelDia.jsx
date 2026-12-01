@@ -8,9 +8,17 @@
 // que se descarga: fase 6 → UN solo archivo con el formato de la plantilla
 // (Plantilla_Pedido.xlsx: Entrega, Nit, Nombre, Dirección, Teléfono, Ciudad,
 // Departamento, Material, Cantidad, Observaciones), venga de PDF, Excel o manual.
+// 01-dic: «Búsqueda inteligente» en el encabezado: busca en los datos de la
+// solicitud Y en los de sus LÍNEAS aunque no se vean en la tabla (entrega,
+// factura, NIT, cliente, dirección, ciudad, SKU, EAN, obs. de línea) y en el
+// nombre de los adjuntos. Ej.: pegar «FV-3-86842» trae la DSE que la contiene.
+// Se suma a los filtros por columna. Las líneas del rango se leen una sola vez,
+// la primera vez que se busca algo.
 // ─────────────────────────────────────────────────────────────────────────
-import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { listarSolicitudes, obtenerLineas } from "../services/solicitudesService";
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import { listarSolicitudes, obtenerLineas, listarLineasSolicitudes } from "../services/solicitudesService";
+import BusquedaInteligente, { Resaltar } from "./BusquedaInteligente";
+import { prepararBusqueda, buscarEnCampos } from "../utils/busquedaInteligente";
 import { normalizarLinea, descargarExcelPlantilla } from "../services/excelDespachoService";
 import { listarAdjuntos } from "../services/adjuntosService";
 import AdjuntosBoton from "./AdjuntosBoton";
@@ -29,6 +37,14 @@ const ESTADO_UI = {
 };
 
 const hoy = () => isoFechaBogota(new Date());
+
+// 01-dic: campos de las líneas que entran en la búsqueda (no se ven en esta tabla)
+const CAMPOS_LINEA = [
+  ["Entrega", "entrega"], ["Factura", "numero_solicitud_2"], ["NIT", "destinatario_nit"], ["Cliente", "destinatario_nombre"],
+  ["Dirección", "destinatario_direccion"], ["Ciudad", "destinatario_ciudad"], ["Departamento", "destinatario_departamento"],
+  ["Teléfono", "destinatario_telefono"], ["SKU", "material"], ["EAN", "ean"], ["Obs. línea", "observaciones"],
+];
+const CAMPOS_VISIBLES = new Set(["N° solicitud", "Fecha y hora", "Área", "Motivo", "Solicitante", "Origen", "Observación", "Estado"]);
 const num = (n) => Number(n || 0).toLocaleString("es-CO", { maximumFractionDigits: 3 });
 
 export default function SolicitudesDelDia({ isMobile, recarga = 0, showToast }) {
@@ -44,6 +60,13 @@ export default function SolicitudesDelDia({ isMobile, recarga = 0, showToast }) 
   const [pagina, setPagina] = useState(1);
   const [porPagina, setPorPagina] = useState(5);
   const filtrar = (k, v) => { setFiltros(f => ({ ...f, [k]: v })); setPagina(1); };
+  // 01-dic: búsqueda inteligente (+ líneas del rango, se leen al buscar por primera vez)
+  const [busqueda, setBusqueda] = useState("");
+  const busquedaDiferida = useDeferredValue(busqueda);
+  const terminos = useMemo(() => prepararBusqueda(busquedaDiferida), [busquedaDiferida]);
+  const [lineasRango, setLineasRango] = useState(null);   // null = sin leer · Map solicitud_id → líneas
+  const lecturaRef = useRef({ version: 0, enCurso: false });   // evita lecturas repetidas o de un rango viejo
+  const buscar = (v) => { setBusqueda(v); setPagina(1); };
 
   const esHoy = desde === hoy() && hasta === hoy();
   const rangoInvalido = Boolean(desde && hasta && desde > hasta);
@@ -54,6 +77,8 @@ export default function SolicitudesDelDia({ isMobile, recarga = 0, showToast }) 
     try {
       const filas = await listarSolicitudes({ desde, hasta, limite: 500 });
       setDatos(filas);
+      lecturaRef.current = { version: lecturaRef.current.version + 1, enCurso: false };
+      setLineasRango(null);   // el rango o los datos cambiaron: las líneas se vuelven a leer al buscar
       try { setAdjuntos(await listarAdjuntos(filas.map(f => f.id))); } catch { setAdjuntos({}); }
     }
     catch (e) { setError(e.message); }
@@ -62,6 +87,25 @@ export default function SolicitudesDelDia({ isMobile, recarga = 0, showToast }) 
 
   // Carga inicial, al cambiar el rango y cada vez que se radica una solicitud
   useEffect(() => { cargar(); }, [cargar, recarga]);
+
+  // Primera búsqueda del rango → se leen sus líneas (una sola consulta paginada)
+  useEffect(() => {
+    const lect = lecturaRef.current;
+    if (!terminos.length || lineasRango || lect.enCurso || !datos.length || rangoInvalido) return;
+    lect.enCurso = true;
+    const version = lect.version;
+    const vigente = () => lecturaRef.current.version === version;
+    listarLineasSolicitudes({ desde, hasta })
+      .then(ls => {
+        if (!vigente()) return;
+        const m = new Map();
+        ls.forEach(l => { if (!m.has(l.solicitud_id)) m.set(l.solicitud_id, []); m.get(l.solicitud_id).push(l); });
+        setLineasRango(m);
+      })
+      .catch(e => { if (vigente()) { setLineasRango(new Map()); if (showToast) showToast("⚠ No se pudieron leer las líneas para la búsqueda: " + e.message); } })
+      .finally(() => { if (vigente()) lecturaRef.current.enCurso = false; });
+  }, [terminos.length, lineasRango, datos.length, desde, hasta, rangoInvalido, showToast]);
+  const leyendoLineas = terminos.length > 0 && datos.length > 0 && !lineasRango;
 
   const totales = useMemo(() => ({
     solicitudes: datos.length,
@@ -72,12 +116,34 @@ export default function SolicitudesDelDia({ isMobile, recarga = 0, showToast }) 
   // Filtros: texto "contiene" (con * como comodín); Área, Motivo y Estado por lista
   const valorFiltro = (sol, k) => k === "hora" ? (esHoy ? horaBogota(sol.radicada_at) : fechaHoraBogota(sol.radicada_at))
     : k === "origen" ? ORIGEN_TXT(sol) : sol[k] ?? "";
-  const filtradas = datos.filter(sol =>
+  const porFiltros = datos.filter(sol =>
     ["numero", "hora", "solicitante_nombre", "origen", "observacion_general"].every(k => coincide(valorFiltro(sol, k), filtros[k]))
     && (!filtros.area || sol.area_solicitante === filtros.area)
     && (!filtros.proceso || sol.proceso === filtros.proceso)
     && (!filtros.estado || sol.estado_codigo === filtros.estado));
+  // 01-dic: campos de la solicitud + los de sus líneas + nombre de los adjuntos
+  const camposBusqueda = (sol) => {
+    const est = ESTADO_UI[sol.estado_codigo]?.label || sol.estado_nombre || sol.estado_codigo;
+    const campos = [
+      ["N° solicitud", sol.numero], ["Fecha y hora", fechaHoraBogota(sol.radicada_at)], ["Área", etiquetaArea(sol.area_solicitante)],
+      ["Motivo", etiquetaMotivo(sol.proceso)], ["Solicitante", sol.solicitante_nombre], ["Correo", sol.solicitante_correo],
+      ["Origen", ORIGEN_TXT(sol)], ["Observación", sol.observacion_general], ["Estado", est], ["Bloque", sol.lote_numero],
+      ["Motivo de anulación", sol.motivo_anulacion], ["Adjunto", (adjuntos[sol.id] || []).map(a => a.nombre).join(" · ")],
+    ];
+    (lineasRango?.get(sol.id) || []).forEach(l => CAMPOS_LINEA.forEach(([etq, k]) => { if (l[k] !== null && l[k] !== undefined && l[k] !== "") campos.push([etq, l[k]]); }));
+    return campos;
+  };
+  const coincidencias = new Map();   // solicitud_id → [[etiqueta, valor]] (solo con búsqueda)
+  const filtradas = !terminos.length ? porFiltros : porFiltros.filter(sol => {
+    const h = buscarEnCampos(camposBusqueda(sol), terminos);
+    if (h) coincidencias.set(sol.id, h);
+    return Boolean(h);
+  });
   const hayFiltros = Object.values(filtros).some(v => String(v || "").trim());
+  const resumenBusqueda = !terminos.length ? ""
+    : leyendoLineas ? "Buscando también en las líneas…"
+    : filtradas.length ? `${filtradas.length} de ${porFiltros.length} solicitud${porFiltros.length !== 1 ? "es" : ""} coincide${filtradas.length !== 1 ? "n" : ""}`
+    : "Sin coincidencias";
   const paginaActual = Math.min(pagina, Math.max(1, Math.ceil(filtradas.length / porPagina)));
   const visibles = filtradas.slice((paginaActual - 1) * porPagina, paginaActual * porPagina);
 
@@ -114,6 +180,12 @@ export default function SolicitudesDelDia({ isMobile, recarga = 0, showToast }) 
             {cargando ? "Cargando…" : `${totales.solicitudes} solicitud${totales.solicitudes !== 1 ? "es" : ""} · ${num(totales.lineas)} línea${totales.lineas !== 1 ? "s" : ""} · ${num(totales.unidades)} unidades`}
           </div>
         </div>
+        {/* 01-dic: búsqueda inteligente */}
+        {datos.length > 0 && (
+          <div style={{ flex: "1 1 300px", display: "flex", justifyContent: "center", minWidth: 0 }}>
+            <BusquedaInteligente valor={busqueda} onChange={buscar} ancho={300} resumen={resumenBusqueda} />
+          </div>
+        )}
         <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
           <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11, color: "#6B8F80" }}>
             Desde
@@ -173,19 +245,32 @@ export default function SolicitudesDelDia({ isMobile, recarga = 0, showToast }) 
             </thead>
             <tbody>
               {visibles.length === 0 && (
-                <tr><td colSpan={12} style={{ ...td, textAlign: "center", color: "#9CB8AE", padding: 16 }}>Ninguna solicitud cumple los filtros.</td></tr>
+                <tr><td colSpan={12} style={{ ...td, textAlign: "center", color: "#9CB8AE", padding: 16 }}>{terminos.length ? (leyendoLineas ? "Buscando también en las líneas de las solicitudes…" : `Ninguna solicitud contiene «${busqueda.trim()}»${hayFiltros ? " con los filtros de columna" : ""}.`) : "Ninguna solicitud cumple los filtros."}</td></tr>
               )}
               {visibles.map(sol => {
                 const est = ESTADO_UI[sol.estado_codigo] || { label: sol.estado_nombre || sol.estado_codigo, color: "#6B8F80", bg: "#F2F8F5" };
+                // 01-dic: coincidencias en datos que no se ven en la tabla (líneas, adjuntos…)
+                // (solo si lo visible no basta para explicar la coincidencia; sin valores repetidos)
+                const halladas = coincidencias.get(sol.id) || [];
+                const bastaVisible = terminos.length > 0 && buscarEnCampos(halladas.filter(([etq]) => CAMPOS_VISIBLES.has(etq)), terminos);
+                const ocultos = bastaVisible ? [] : halladas.filter(([etq], i, arr) => !CAMPOS_VISIBLES.has(etq) && arr.findIndex(([e2, v2]) => !CAMPOS_VISIBLES.has(e2) && String(v2) === String(arr[i][1])) === i);
+                const R = (t) => <Resaltar texto={t} terminos={terminos} />;
                 return (
-                  <tr key={sol.id}>
-                    <td style={{ ...td, fontWeight: 700, color: "#0F6E56" }}>{sol.numero}</td>
-                    <td style={td}>{esHoy ? horaBogota(sol.radicada_at) : fechaHoraBogota(sol.radicada_at)}</td>
-                    <td style={td}>{etiquetaArea(sol.area_solicitante)}</td>
-                    <td style={td}>{etiquetaMotivo(sol.proceso) || "—"}</td>
-                    <td style={{ ...td, maxWidth: 200, overflow: "hidden", textOverflow: "ellipsis" }} title={sol.solicitante_correo || ""}>{sol.solicitante_nombre}</td>
-                    <td style={{ ...td, color: "#6B8F80" }}>{ORIGEN_TXT(sol)}</td>
-                    <td style={{ ...td, maxWidth: 240, overflow: "hidden", textOverflow: "ellipsis", color: sol.observacion_general ? "#1a2e27" : "#C9D6D0" }} title={sol.observacion_general || ""}>{sol.observacion_general || "—"}</td>
+                  <tr key={sol.id} style={{ background: terminos.length ? "#FFFDF3" : undefined }}>
+                    <td style={{ ...td, fontWeight: 700, color: "#0F6E56" }}>
+                      {R(sol.numero)}
+                      {ocultos.length > 0 && (
+                        <div title={ocultos.map(([e, x]) => `${e}: ${x}`).join("\n")} style={{ fontSize: 10.5, fontWeight: 500, color: "#8A6D00", marginTop: 2, maxWidth: 230, overflow: "hidden", textOverflow: "ellipsis" }}>
+                          ↳ {ocultos[0][0]}: {R(ocultos[0][1])}{ocultos.length > 1 ? ` (+${ocultos.length - 1})` : ""}
+                        </div>
+                      )}
+                    </td>
+                    <td style={td}>{R(esHoy ? horaBogota(sol.radicada_at) : fechaHoraBogota(sol.radicada_at))}</td>
+                    <td style={td}>{R(etiquetaArea(sol.area_solicitante))}</td>
+                    <td style={td}>{etiquetaMotivo(sol.proceso) ? R(etiquetaMotivo(sol.proceso)) : "—"}</td>
+                    <td style={{ ...td, maxWidth: 200, overflow: "hidden", textOverflow: "ellipsis" }} title={sol.solicitante_correo || ""}>{R(sol.solicitante_nombre)}</td>
+                    <td style={{ ...td, color: "#6B8F80" }}>{R(ORIGEN_TXT(sol))}</td>
+                    <td style={{ ...td, maxWidth: 240, overflow: "hidden", textOverflow: "ellipsis", color: sol.observacion_general ? "#1a2e27" : "#C9D6D0" }} title={sol.observacion_general || ""}>{sol.observacion_general ? R(sol.observacion_general) : "—"}</td>
                     <td style={{ ...td, textAlign: "right" }}>{num(sol.total_lineas)}</td>
                     <td style={{ ...td, textAlign: "right" }}>{num(sol.total_unidades)}</td>
                     <td style={td}>
